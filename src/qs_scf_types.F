@@ -123,6 +123,13 @@ MODULE qs_scf_types
       INTEGER :: cholesky_method = -1, nelectron = -1, method = -1, mixing_method = -1, nskip_mixing = -1
       TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER :: hfx_pmix_p => NULL(), hfx_pmix_k => NULL()
       REAL(KIND=dp) :: hfx_pmix_lag = 0.0_dp, hfx_pmix_res = 0.0_dp
+      ! state of the density damping for the exact-exchange build (&HF DENSITY_DAMPING)
+      INTEGER :: hfx_pmix_last_iter = -1, hfx_pmix_stall = 0, hfx_pmix_nsync = 0, hfx_pmix_last_sync = -100
+      INTEGER :: hfx_pmix_since_upd = 0, hfx_pmix_hold = 1
+      LOGICAL :: hfx_pmix_active = .FALSE., hfx_pmix_k_valid = .FALSE., hfx_pmix_reuse = .FALSE.
+      REAL(KIND=dp) :: hfx_pmix_ehfx = 0.0_dp, hfx_pmix_lag_removed = 0.0_dp
+      REAL(KIND=dp) :: hfx_pmix_alpha_cur = 0.0_dp, hfx_pmix_alpha_in = -1.0_dp
+      REAL(KIND=dp) :: hfx_pmix_res_best = HUGE(0.0_dp)
       REAL(KIND=dp) :: iter_param = -1.0_dp, iter_delta = -1.0_dp, p_mix_alpha = -1.0_dp, sum_zeff_corr = -1.0_dp
       ! ADIIS diagnostics: accepted-step norm and raw-map delta.
       REAL(KIND=dp) :: step_norm = -1.0_dp, raw_map_delta = -1.0_dp

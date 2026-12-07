@@ -99,7 +99,9 @@ CONTAINS
       CALL keyword_create(keyword, __LOCATION__, name="DENSITY_DAMPING_HOLD", &
                           description="Update the damped density matrix only every n-th SCF iteration and "// &
                           "reuse the exchange matrix in between (no four-centre contraction in these "// &
-                          "iterations). 1 updates in every iteration.", &
+                          "iterations). 1 updates in every iteration. The exchange matrix is only reused with ADMM, "// &
+                          "a single HF section, without RI and at the Gamma point; otherwise it is rebuilt "// &
+                          "in every iteration.", &
                           usage="DENSITY_DAMPING_HOLD 4", default_i_val=1)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)

@@ -152,17 +152,6 @@ MODULE hfx_admm_utils
 
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'hfx_admm_utils'
 
-   ! state of the density damping for the exact-exchange build (&HF DENSITY_DAMPING)
-   INTEGER, SAVE, PRIVATE                                       :: pmix_last_iter = -1, pmix_stall = 0, &
-                                                                   pmix_nsync = 0, pmix_last_sync = -100
-   LOGICAL, SAVE, PRIVATE                                       :: pmix_active = .FALSE., &
-                                                                   pmix_k_valid = .FALSE., pmix_reuse = .FALSE.
-   INTEGER, SAVE, PRIVATE                                       :: pmix_since_upd = 0, pmix_hold = 1
-   REAL(KIND=dp), SAVE, PRIVATE                                 :: pmix_ehfx = 0.0_dp
-   REAL(KIND=dp), SAVE, PRIVATE                                 :: pmix_lag_removed = 0.0_dp
-   REAL(KIND=dp), SAVE, PRIVATE                                 :: pmix_alpha_cur = 0.0_dp, pmix_alpha_in = -1.0_dp, &
-                                                                   pmix_res_best = HUGE(0.0_dp)
-
 CONTAINS
 
 ! **************************************************************************************************
@@ -1170,10 +1159,8 @@ CONTAINS
 
       INTEGER                                            :: handle, img, irep, ispin, mspin, &
                                                             n_rep_hf, nimages, ns, nspins
-      LOGICAL                                            :: distribute_fock_matrix, &
-                                                            do_adiabatic_rescaling, &
-                                                            hfx_treat_lsd_in_core, &
-                                                            s_mstruct_changed, use_virial
+      LOGICAL :: distribute_fock_matrix, do_adiabatic_rescaling, hfx_treat_lsd_in_core, reuse_k, &
+         s_mstruct_changed, use_virial
       REAL(dp)                                           :: eh1, ehfx, ehfxrt, eold
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: hf_energy
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER :: matrix_ks_1d, matrix_ks_aux_fit, &
@@ -1295,8 +1282,8 @@ CONTAINS
 
          ELSE
 
-            CALL hfx_pmix_k_restore(qs_env, matrix_ks_orb, ehfx, n_rep_hf)
-            IF (.NOT. pmix_reuse) THEN
+            CALL hfx_pmix_k_restore(qs_env, matrix_ks_orb, ehfx, n_rep_hf, reuse_k)
+            IF (.NOT. reuse_k) THEN
                DO ispin = 1, mspin
                   CALL integrate_four_center(qs_env, x_data, matrix_ks_orb, eh1, rho_ao_orb, hfx_sections, &
                                              para_env, s_mstruct_changed, irep, distribute_fock_matrix, &
@@ -2625,12 +2612,12 @@ CONTAINS
       TYPE(qs_scf_env_type), POINTER                     :: scf_env
       TYPE(scf_control_type), POINTER                    :: scf_control
 
-      pmix_reuse = .FALSE.
-      pmix_active = .FALSE.
-      IF (calculate_forces .OR. just_energy) RETURN
       NULLIFY (scf_env)
       CALL get_qs_env(qs_env, scf_env=scf_env)
       IF (.NOT. ASSOCIATED(scf_env)) RETURN
+      scf_env%hfx_pmix_reuse = .FALSE.
+      scf_env%hfx_pmix_active = .FALSE.
+      IF (calculate_forces .OR. just_energy) RETURN
 
       CALL section_vals_val_get(hfx_sections, "DENSITY_DAMPING", r_val=alpha0, i_rep_section=irep)
       CALL section_vals_val_get(hfx_sections, "DENSITY_DAMPING_ADAPTIVE", l_val=adaptive, i_rep_section=irep)
@@ -2641,8 +2628,8 @@ CONTAINS
          RETURN
       END IF
       hold = MAX(1, hold)
-      pmix_hold = hold
-      pmix_active = .TRUE.
+      scf_env%hfx_pmix_hold = hold
+      scf_env%hfx_pmix_active = .TRUE.
       iter = scf_env%iter_count
 
       reinit = .NOT. ASSOCIATED(scf_env%hfx_pmix_p)
@@ -2670,39 +2657,39 @@ CONTAINS
                CALL dbcsr_copy(scf_env%hfx_pmix_p(ispin, img)%matrix, rho_ao(ispin, img)%matrix)
             END DO
          END DO
-         pmix_last_iter = iter
+         scf_env%hfx_pmix_last_iter = iter
          ! keep a damping factor learned earlier in this run (e.g. before a restart of the inner SCF loop)
-         IF (alpha0 /= pmix_alpha_in .OR. pmix_alpha_cur <= 0.0_dp .OR. pmix_alpha_cur > alpha0) THEN
-            pmix_alpha_cur = alpha0
+    IF (alpha0 /= scf_env%hfx_pmix_alpha_in .OR. scf_env%hfx_pmix_alpha_cur <= 0.0_dp .OR. scf_env%hfx_pmix_alpha_cur > alpha0) THEN
+            scf_env%hfx_pmix_alpha_cur = alpha0
          END IF
-         pmix_alpha_in = alpha0
-         pmix_res_best = HUGE(0.0_dp)
-         pmix_stall = 0
-         pmix_nsync = 0
-         pmix_last_sync = -100
-         pmix_lag_removed = 0.0_dp
-         pmix_k_valid = .FALSE.
-         pmix_since_upd = 0
+         scf_env%hfx_pmix_alpha_in = alpha0
+         scf_env%hfx_pmix_res_best = HUGE(0.0_dp)
+         scf_env%hfx_pmix_stall = 0
+         scf_env%hfx_pmix_nsync = 0
+         scf_env%hfx_pmix_last_sync = -100
+         scf_env%hfx_pmix_lag_removed = 0.0_dp
+         scf_env%hfx_pmix_k_valid = .FALSE.
+         scf_env%hfx_pmix_since_upd = 0
          scf_env%hfx_pmix_lag = 0.0_dp
          scf_env%hfx_pmix_res = 0.0_dp
          RETURN
       END IF
 
-      IF (iter /= pmix_last_iter) THEN
+      IF (iter /= scf_env%hfx_pmix_last_iter) THEN
          ! adaptive damping, based on the density residual without the exchange lag
          res = scf_env%hfx_pmix_res
          IF (adaptive .AND. iter > 3) THEN
-            IF (res < pmix_res_best) THEN
-               pmix_res_best = res
-               pmix_stall = 0
+            IF (res < scf_env%hfx_pmix_res_best) THEN
+               scf_env%hfx_pmix_res_best = res
+               scf_env%hfx_pmix_stall = 0
             ELSE
-               pmix_stall = pmix_stall + 1
+               scf_env%hfx_pmix_stall = scf_env%hfx_pmix_stall + 1
             END IF
-            no_progress = (pmix_stall >= 5 .AND. res > 2.0_dp*pmix_res_best) .OR. pmix_stall >= 15
-            IF (no_progress .AND. pmix_alpha_cur > alpha_min) THEN
-               pmix_alpha_cur = MAX(alpha_min, 0.5_dp*pmix_alpha_cur)
-               pmix_res_best = res
-               pmix_stall = 0
+          no_progress = (scf_env%hfx_pmix_stall >= 5 .AND. res > 2.0_dp*scf_env%hfx_pmix_res_best) .OR. scf_env%hfx_pmix_stall >= 15
+            IF (no_progress .AND. scf_env%hfx_pmix_alpha_cur > alpha_min) THEN
+               scf_env%hfx_pmix_alpha_cur = MAX(alpha_min, 0.5_dp*scf_env%hfx_pmix_alpha_cur)
+               scf_env%hfx_pmix_res_best = res
+               scf_env%hfx_pmix_stall = 0
             END IF
          END IF
          ! synchronise the exchange with the density once the density itself is converged
@@ -2711,15 +2698,15 @@ CONTAINS
             NULLIFY (scf_control)
             CALL get_qs_env(qs_env, scf_control=scf_control)
             IF (ASSOCIATED(scf_control)) THEN
-               IF (scf_env%hfx_pmix_lag > scf_control%eps_scf .AND. iter - pmix_last_sync >= 10) THEN
-                  do_sync = res < scf_control%eps_scf .AND. pmix_nsync < 30
+               IF (scf_env%hfx_pmix_lag > scf_control%eps_scf .AND. iter - scf_env%hfx_pmix_last_sync >= 10) THEN
+                  do_sync = res < scf_control%eps_scf .AND. scf_env%hfx_pmix_nsync < 30
                END IF
             END IF
-            IF (do_sync) pmix_lag_removed = scf_env%hfx_pmix_lag
+            IF (do_sync) scf_env%hfx_pmix_lag_removed = scf_env%hfx_pmix_lag
          END IF
          ! hold: keep the damped matrix (and with it the exchange matrix) for hold-1 iterations
-         held = hold > 1 .AND. .NOT. do_sync .AND. pmix_since_upd < hold - 1
-         alpha_eff = 1.0_dp - (1.0_dp - pmix_alpha_cur)**hold
+         held = hold > 1 .AND. .NOT. do_sync .AND. scf_env%hfx_pmix_since_upd < hold - 1
+         alpha_eff = 1.0_dp - (1.0_dp - scf_env%hfx_pmix_alpha_cur)**hold
          lag = 0.0_dp
          DO img = 1, SIZE(rho_ao, 2)
             DO ispin = 1, SIZE(rho_ao, 1)
@@ -2739,30 +2726,30 @@ CONTAINS
             END DO
          END DO
          IF (do_sync) THEN
-            pmix_nsync = pmix_nsync + 1
-            pmix_last_sync = iter
-            pmix_res_best = HUGE(0.0_dp)
-            pmix_stall = 0
+            scf_env%hfx_pmix_nsync = scf_env%hfx_pmix_nsync + 1
+            scf_env%hfx_pmix_last_sync = iter
+            scf_env%hfx_pmix_res_best = HUGE(0.0_dp)
+            scf_env%hfx_pmix_stall = 0
          END IF
          IF (held) THEN
-            pmix_since_upd = pmix_since_upd + 1
+            scf_env%hfx_pmix_since_upd = scf_env%hfx_pmix_since_upd + 1
             scf_env%hfx_pmix_lag = lag
          ELSE
-            pmix_since_upd = 0
-            pmix_k_valid = .FALSE.
+            scf_env%hfx_pmix_since_upd = 0
+            scf_env%hfx_pmix_k_valid = .FALSE.
             scf_env%hfx_pmix_lag = (1.0_dp - alpha_eff)*lag
          END IF
          ! the iteration of a synchronisation must not count as converged: the exchange built from
          ! the synchronised matrix has not acted on the density yet. Keep the removed lag in the
          ! residual once; the next iteration measures the real response.
-         IF (do_sync) scf_env%hfx_pmix_lag = pmix_lag_removed
-         pmix_last_iter = iter
+         IF (do_sync) scf_env%hfx_pmix_lag = scf_env%hfx_pmix_lag_removed
+         scf_env%hfx_pmix_last_iter = iter
          logger => cp_get_default_logger()
          iunit = cp_logger_get_default_io_unit(logger)
          IF (iunit > 0) THEN
             IF (do_sync) THEN
                WRITE (iunit, '(T2,A,ES10.3,A,I5)') "HFX| exchange density synchronised, lag removed=", &
-                  pmix_lag_removed, "  iter", iter
+                  scf_env%hfx_pmix_lag_removed, "  iter", iter
             ELSE IF (held) THEN
                WRITE (iunit, '(T2,A,ES10.3,A,I5)') "HFX| exchange matrix reused:              lag=", &
                   scf_env%hfx_pmix_lag, "  iter", iter
@@ -2773,40 +2760,43 @@ CONTAINS
          END IF
       END IF
       rho_ao => scf_env%hfx_pmix_p
-      pmix_reuse = pmix_k_valid .AND. hold > 1
+      scf_env%hfx_pmix_reuse = scf_env%hfx_pmix_k_valid .AND. hold > 1
 
    END SUBROUTINE hfx_pmix_apply
 
 ! **************************************************************************************************
 !> \brief Reuse the exchange matrix of the last build if the damped density matrix is unchanged
-!>        (&HF DENSITY_DAMPING_HOLD). pmix_reuse is .TRUE. on exit only if the matrix was added.
+!>        (&HF DENSITY_DAMPING_HOLD).
 !> \param qs_env ...
 !> \param matrix_ks exchange part of the KS matrix (zero on entry)
 !> \param ehfx exchange energy
 !> \param n_rep_hf number of &HF sections
+!> \param reused .TRUE. if the stored exchange matrix was added to matrix_ks
 ! **************************************************************************************************
-   SUBROUTINE hfx_pmix_k_restore(qs_env, matrix_ks, ehfx, n_rep_hf)
+   SUBROUTINE hfx_pmix_k_restore(qs_env, matrix_ks, ehfx, n_rep_hf, reused)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrix_ks
       REAL(KIND=dp), INTENT(INOUT)                       :: ehfx
       INTEGER, INTENT(IN)                                :: n_rep_hf
+      LOGICAL, INTENT(OUT)                               :: reused
 
       INTEGER                                            :: ispin
       TYPE(qs_scf_env_type), POINTER                     :: scf_env
 
-      IF (.NOT. pmix_reuse) RETURN
-      pmix_reuse = .FALSE.
-      IF (.NOT. pmix_k_valid .OR. n_rep_hf /= 1) RETURN
+      reused = .FALSE.
       NULLIFY (scf_env)
       CALL get_qs_env(qs_env, scf_env=scf_env)
       IF (.NOT. ASSOCIATED(scf_env)) RETURN
+      IF (.NOT. scf_env%hfx_pmix_reuse) RETURN
+      scf_env%hfx_pmix_reuse = .FALSE.
+      IF (.NOT. scf_env%hfx_pmix_k_valid .OR. n_rep_hf /= 1) RETURN
       IF (.NOT. ASSOCIATED(scf_env%hfx_pmix_k)) RETURN
       IF (SIZE(scf_env%hfx_pmix_k, 1) /= SIZE(matrix_ks, 1) .OR. SIZE(matrix_ks, 2) /= 1) RETURN
       DO ispin = 1, SIZE(matrix_ks, 1)
          CALL dbcsr_add(matrix_ks(ispin, 1)%matrix, scf_env%hfx_pmix_k(ispin, 1)%matrix, 1.0_dp, 1.0_dp)
       END DO
-      ehfx = pmix_ehfx
-      pmix_reuse = .TRUE.
+      ehfx = scf_env%hfx_pmix_ehfx
+      reused = .TRUE.
 
    END SUBROUTINE hfx_pmix_k_restore
 
@@ -2829,13 +2819,13 @@ CONTAINS
       TYPE(qs_scf_env_type), POINTER                     :: scf_env
 
       ! builds for forces or energy-only calls do not change the damped matrix: keep what is stored
-      IF (.NOT. pmix_active) RETURN
-      pmix_k_valid = .FALSE.
-      IF (pmix_hold <= 1 .OR. n_rep_hf /= 1 .OR. .NOT. usable) RETURN
-      IF (SIZE(matrix_ks, 2) /= 1) RETURN
       NULLIFY (scf_env)
       CALL get_qs_env(qs_env, scf_env=scf_env)
       IF (.NOT. ASSOCIATED(scf_env)) RETURN
+      IF (.NOT. scf_env%hfx_pmix_active) RETURN
+      scf_env%hfx_pmix_k_valid = .FALSE.
+      IF (scf_env%hfx_pmix_hold <= 1 .OR. n_rep_hf /= 1 .OR. .NOT. usable) RETURN
+      IF (SIZE(matrix_ks, 2) /= 1) RETURN
       IF (ASSOCIATED(scf_env%hfx_pmix_k)) THEN
          IF (SIZE(scf_env%hfx_pmix_k, 1) /= SIZE(matrix_ks, 1)) THEN
             DO ispin = 1, SIZE(scf_env%hfx_pmix_k, 1)
@@ -2857,8 +2847,8 @@ CONTAINS
       DO ispin = 1, SIZE(matrix_ks, 1)
          CALL dbcsr_copy(scf_env%hfx_pmix_k(ispin, 1)%matrix, matrix_ks(ispin, 1)%matrix)
       END DO
-      pmix_ehfx = ehfx
-      pmix_k_valid = .TRUE.
+      scf_env%hfx_pmix_ehfx = ehfx
+      scf_env%hfx_pmix_k_valid = .TRUE.
 
    END SUBROUTINE hfx_pmix_k_store
 
